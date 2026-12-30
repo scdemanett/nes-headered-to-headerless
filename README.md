@@ -75,3 +75,7 @@ uv run nes_fix.py --fixdat <fixdat.dat> --input <headered_dir> --output <out_dir
 ```
 
 Add `--dry-run` to list matches without writing files. Exit code `0` means every fixdat entry was satisfied, `2` means some are still missing, `1` is a usage or runtime error.
+
+## Support the project
+
+NES Headerless Fixer is free to use. If it's useful to you, you can support its development through [GitHub Sponsors](https://github.com/sponsors/scdemanett) or [Ko-fi](https://ko-fi.com/multimediality).
