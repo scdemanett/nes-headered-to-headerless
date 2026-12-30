@@ -106,6 +106,9 @@ export function App() {
       setSettings(info.settings);
       setSettingsPath(info.settingsPath);
       setPortable(info.portable);
+      if (info.error) {
+        setNotice(`${info.error}. Changing a setting starts fresh and keeps the old file as settings.json.bak.`);
+      }
       await handlePaths(await api.takePendingDats());
     })().catch((e) => setNotice(String(e)));
 

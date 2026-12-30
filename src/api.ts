@@ -10,6 +10,7 @@ export interface SettingsInfo {
   settings: Settings;
   settingsPath: string;
   portable: boolean;
+  error: string | null;
 }
 
 export interface Written {

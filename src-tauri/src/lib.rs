@@ -2,6 +2,7 @@ mod core;
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -10,9 +11,10 @@ use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 
 const SETTINGS_FILE: &str = "settings.json";
+const SETTINGS_BACKUP_FILE: &str = "settings.json.bak";
 const INDEX_FILE: &str = "index-cache.json";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
   search_dirs: Vec<String>,
@@ -26,6 +28,8 @@ struct SettingsInfo {
   settings: Settings,
   settings_path: String,
   portable: bool,
+  /// Why the settings file could not be used, when it exists but is unreadable.
+  error: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -72,12 +76,28 @@ fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
   }
 }
 
-fn load_settings(app: &AppHandle) -> Settings {
-  data_dir(app)
-    .ok()
-    .and_then(|dir| fs::read(dir.join(SETTINGS_FILE)).ok())
-    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-    .unwrap_or_default()
+/// A missing file means defaults; a damaged or unreadable one is an error, so
+/// it is never mistaken for empty settings.
+fn read_settings(dir: &Path) -> Result<Settings, String> {
+  let path = dir.join(SETTINGS_FILE);
+  let bytes = match fs::read(&path) {
+    Ok(bytes) => bytes,
+    Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Settings::default()),
+    Err(e) => return Err(format!("Could not read {}: {e}", path.display())),
+  };
+  serde_json::from_slice(&bytes).map_err(|e| format!("{} is damaged: {e}", path.display()))
+}
+
+/// Save settings, first keeping a copy of any existing file that can't be
+/// read. If that copy can't be made, nothing is overwritten.
+fn write_settings(dir: &Path, settings: &Settings) -> Result<(), String> {
+  let path = dir.join(SETTINGS_FILE);
+  if read_settings(dir).is_err() {
+    fs::copy(&path, dir.join(SETTINGS_BACKUP_FILE))
+      .map_err(|e| format!("Could not back up {}: {e}", path.display()))?;
+  }
+  let json = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+  core::atomic_write(&path, &json).map_err(|e| e.to_string())
 }
 
 fn existing_files<I: IntoIterator<Item = String>>(args: I, cwd: &Path) -> Vec<String> {
@@ -91,19 +111,22 @@ fn existing_files<I: IntoIterator<Item = String>>(args: I, cwd: &Path) -> Vec<St
 
 #[tauri::command]
 fn get_settings(app: AppHandle) -> Result<SettingsInfo, String> {
+  let dir = data_dir(&app)?;
+  let (settings, error) = match read_settings(&dir) {
+    Ok(settings) => (settings, None),
+    Err(e) => (Settings::default(), Some(e)),
+  };
   Ok(SettingsInfo {
-    settings: load_settings(&app),
-    settings_path: data_dir(&app)?.join(SETTINGS_FILE).to_string_lossy().into_owned(),
+    settings,
+    settings_path: dir.join(SETTINGS_FILE).to_string_lossy().into_owned(),
     portable: portable_dir().is_some(),
+    error,
   })
 }
 
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: Settings) -> Result<(), String> {
-  let dir = data_dir(&app)?;
-  fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-  let json = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
-  fs::write(dir.join(SETTINGS_FILE), json).map_err(|e| e.to_string())
+  write_settings(&data_dir(&app)?, &settings)
 }
 
 #[tauri::command]
@@ -121,7 +144,7 @@ fn classify_paths(paths: Vec<String>) -> Classified {
 #[tauri::command]
 fn clear_index(app: AppHandle) -> Result<(), String> {
   match fs::remove_file(data_dir(&app)?.join(INDEX_FILE)) {
-    Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+    Err(e) if e.kind() != ErrorKind::NotFound => Err(e.to_string()),
     _ => Ok(()),
   }
 }
@@ -137,18 +160,20 @@ async fn run_fixdats(
   running: State<'_, Running>,
   paths: Vec<String>,
 ) -> Result<RunResult, String> {
-  let settings = load_settings(&app);
+  let dir = data_dir(&app)?;
+  let settings = read_settings(&dir)?;
+  let cache_path = dir.join(INDEX_FILE);
   if settings.search_dirs.is_empty() {
     return Err("Add at least one search folder first.".into());
   }
   if settings.output_dir.trim().is_empty() {
     return Err("Choose an output folder first.".into());
   }
+  // Nothing between here and the reset below may return early.
   if running.0.swap(true, Ordering::SeqCst) {
     return Err("A run is already in progress.".into());
   }
 
-  let cache_path = data_dir(&app)?.join(INDEX_FILE);
   let handle = app.clone();
   let outcome = tauri::async_runtime::spawn_blocking(move || {
     let started = Instant::now();
@@ -212,4 +237,37 @@ pub fn run() {
     ])
     .run(tauri::generate_context!())
     .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn damaged_settings_are_reported_and_backed_up_before_saving() {
+    let dir = std::env::temp_dir().join(format!("nes-fixer-test-settings-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let settings = Settings {
+      search_dirs: vec!["D:\\ROMs".into()],
+      output_dir: "D:\\out".into(),
+      dry_run: true,
+    };
+
+    // Missing file (and folder): defaults, and saving leaves no backup.
+    assert_eq!(read_settings(&dir), Ok(Settings::default()));
+    write_settings(&dir, &settings).unwrap();
+    write_settings(&dir, &settings).unwrap();
+    assert_eq!(read_settings(&dir), Ok(settings.clone()));
+    assert!(!dir.join(SETTINGS_BACKUP_FILE).exists());
+
+    let damaged = br#"{ "searchDirs": ["D:\\ROMs"#;
+    fs::write(dir.join(SETTINGS_FILE), damaged).unwrap();
+    assert!(read_settings(&dir).unwrap_err().contains("damaged"));
+
+    write_settings(&dir, &settings).unwrap();
+    assert_eq!(fs::read(dir.join(SETTINGS_BACKUP_FILE)).unwrap(), damaged);
+    assert_eq!(read_settings(&dir), Ok(settings));
+
+    let _ = fs::remove_dir_all(&dir);
+  }
 }

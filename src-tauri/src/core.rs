@@ -275,7 +275,7 @@ fn load_cache(path: &Path) -> HashMap<String, CachedFile> {
     .unwrap_or_default()
 }
 
-fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
+pub fn atomic_write(path: &Path, data: &[u8]) -> io::Result<()> {
   if let Some(parent) = path.parent() {
     fs::create_dir_all(parent)?;
   }
@@ -305,7 +305,14 @@ pub fn build_index(
       warnings.push(format!("Search folder not found: {}", dir.display()));
       continue;
     }
-    for entry in WalkDir::new(dir).into_iter().filter_map(Result::ok) {
+    for entry in WalkDir::new(dir) {
+      let entry = match entry {
+        Ok(entry) => entry,
+        Err(e) => {
+          warnings.push(format!("Skipped part of a search folder: {e}"));
+          continue;
+        }
+      };
       if !entry.file_type().is_file() {
         continue;
       }
@@ -313,8 +320,9 @@ pub fn build_index(
       if !(ROM_EXTENSIONS.contains(&ext.as_str()) || ext == "zip" || ext == "7z") {
         continue;
       }
-      if let Ok(meta) = entry.metadata() {
-        paths.push((entry.into_path(), meta.len(), mtime_millis(&meta)));
+      match entry.metadata() {
+        Ok(meta) => paths.push((entry.into_path(), meta.len(), mtime_millis(&meta))),
+        Err(e) => warnings.push(format!("Could not read {}: {e}", entry.path().display())),
       }
     }
   }
@@ -595,6 +603,30 @@ mod tests {
     let again = process_fixdat(&fixdat, &index, &out, false);
     assert_eq!(again.present.len(), 3);
     assert!(again.written.is_empty());
+
+    let _ = fs::remove_dir_all(&root);
+  }
+
+  #[cfg(windows)]
+  #[test]
+  fn warns_about_unreadable_subfolders() {
+    let icacls = |dir: &Path, args: &[&str]| {
+      let out = std::process::Command::new("icacls").arg(dir).args(args).output().unwrap();
+      assert!(out.status.success(), "{out:?}");
+    };
+    let root = scratch("unreadable");
+    let (roms, locked) = (root.join("roms"), root.join("roms").join("locked"));
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(roms.join("ok.nes"), headered(b"payload")).unwrap();
+
+    // *S-1-1-0 is Everyone; RD is "list folder".
+    icacls(&locked, &["/deny", "*S-1-1-0:(RD)"]);
+    let index = build_index(&[roms], &root.join("index.json"), &|_, _| {});
+    icacls(&locked, &["/remove:d", "*S-1-1-0"]);
+
+    assert_eq!(index.files.len(), 1, "readable files are still indexed");
+    assert_eq!(index.warnings.len(), 1, "{:?}", index.warnings);
+    assert!(index.warnings[0].contains("locked"), "{:?}", index.warnings);
 
     let _ = fs::remove_dir_all(&root);
   }
